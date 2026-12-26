@@ -17,12 +17,34 @@ import shutil
 import tempfile
 from typing import Any
 
+from pymobiledevice3.services.mobile_config import MobileConfigService
 from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
 
 from . import device
 from .config import ENROLLMENT_PREFIX
 
 log = logging.getLogger("apd.clean")
+
+
+async def try_clear_cloud_configuration(udid: str) -> dict[str, Any]:
+    """路线 A（首选）：监管在本机的落盘形态就是设备端"云端配置"（MCInstall 服务，
+    官方私有接口，pymobiledevice3 已封装 Get/SetCloudConfiguration）。
+    先尝试直接清空/删除监督字段；若设备校验签名拒绝，再回落路线 B 备份恢复改写。
+
+    TODO(M1)：在真机上确认清空语义——SetCloudConfiguration({}) 是否等效移除、
+    还是必须删除特定键（OrganizationName / ProvisionalEnrollmentExpiry / 证书链字段）。
+    """
+    lockdown = await device.connect(udid)
+    mc = MobileConfigService(lockdown)
+    cc = await mc.get_cloud_configuration()
+    if not cc:
+        return {"ok": True, "state": "no-cloud-config"}
+    try:
+        await mc.set_cloud_configuration({})
+        after = await mc.get_cloud_configuration()
+        return {"ok": not after, "before_keys": sorted(cc), "after": after}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "before_keys": sorted(cc)}
 
 
 async def safety_backup(udid: str, out_dir: str) -> str:
@@ -79,14 +101,18 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False) -> dict[s
     if not device.is_own_enrollment(state.get("profiles", [])):
         return {**result, "ok": False, "error": "设备上未发现本平台入网描述文件，拒绝执行"}
 
-    removals = [p for p in state["profiles"] if p.startswith(ENROLLMENT_PREFIX)]
-    restore_dir = build_min_restore_set(backup_dir, state["udid"], removals)
-    result["steps"].append({"build_restore_set": restore_dir})
+    cc = await try_clear_cloud_configuration(udid)
+    result["steps"].append({"cloud_config": cc})
     if dry_run:
         return {**result, "ok": True, "dry_run": True}
 
-    await restore_min_set(udid, restore_dir)
-    result["steps"].append({"restored": True})
+    if not cc.get("ok"):
+        # 路线 B：备份恢复改写 MCMeta/配置域（对应竞品 clearSupervision 模板）
+        removals = [p for p in state["profiles"] if p.startswith(ENROLLMENT_PREFIX)]
+        restore_dir = build_min_restore_set(backup_dir, state["udid"], removals)
+        result["steps"].append({"build_restore_set": restore_dir})
+        await restore_min_set(udid, restore_dir)
+        result["steps"].append({"restored": True})
     await asyncio.sleep(90)
     result["state_after"] = await device.inspect(udid)
     return {**result, "ok": True}

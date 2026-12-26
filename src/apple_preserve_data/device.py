@@ -30,16 +30,13 @@ async def inspect(udid: str | None = None) -> dict[str, Any]:
         "device_name": values.get("DeviceName"),
     }
     try:
-        from pymobiledevice3.services.mobile_gestalt import MobileGestaltService
-        gestalt = MobileGestaltService(lockdown)
-        info["supervised"] = await gestalt.getvalue("supervised")
-    except Exception:
-        # M1 待办：确认 iOS 17/18/26 上取 supervised 标记的可靠途径
-        info["supervised"] = None
-    try:
         mc = MobileConfigService(lockdown)
         profiles = await mc.get_profile_list()
         info["profiles"] = sorted(profiles.get("ProfileList", {}))
+        cc = await mc.get_cloud_configuration()
+        info["cloud_configuration"] = cc
+        # 监管的落盘形态即设备端云端配置（含锁头名称/临时入网到期日等），有则为已监督
+        info["supervised"] = bool(cc)
     except Exception as exc:
         info["profiles_error"] = str(exc)
     return info
