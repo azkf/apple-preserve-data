@@ -101,10 +101,19 @@ def clean_cmd(
 ) -> None:
     """执行设备端监管残留清理（扣 1 积分，失败自动退还）。"""
     _setup_logging()
-    _guard(udid)
+    state = _guard(udid)
     if offline and not OFFLINE_ALLOWED:
         typer.echo("发布版本不允许 --offline。", err=True)
         raise typer.Exit(3)
+    # 计费前置判断：设备本来就干净、或他平台设备未确认风险时，不申请授权、不扣分
+    preflight = device.supervision_preflight(state)
+    if preflight["level"] == "no-supervision":
+        typer.echo("设备无监管残留，无需清理，本次不扣积分。")
+        return
+    if preflight["level"] == "foreign" and not yes:
+        typer.echo(f"设备监管方为「{preflight.get('organization', '未知')}」，非本平台入网，"
+                   "清理后存在被对方重新拉回监管的风险。确认承担请加 --yes。本次未扣积分。", err=True)
+        raise typer.Exit(6)
     nonce = None
     if not offline:
         auth = authorize(udid)
