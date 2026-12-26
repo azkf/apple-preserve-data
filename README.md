@@ -23,6 +23,7 @@
 ## 命令一览
 
 ```
+apd gui                        # 图形向导（门店操作员推荐入口：登录→体检→备份→清理→复检）
 apd devices                    # 列出已连接的 iOS 设备
 apd login / logout / whoami    # 平台账号登录（口令按服务端口径加密传输）
 apd balance                    # 查询积分余额
@@ -35,18 +36,16 @@ apd verify --udid ...          # 独立复检（清理是否生效、有无回�
 ## 里程碑
 
 - M1 协议链验证：**已完成**（2026-12-26，iOS 27.2.1 / 24B156 真机全链路通过，资料无损、无回弹）。
-- M2 平台对接：主后端新增积分三接口（credits / cleanup/authorize / cleanup/report）与管理台充值页，
-  工具端登录与扣积分链路已按契约实现，待服务端上线联调。
-- M3 产品化：Windows 安装包（PyInstaller）、自动更新、门店操作向导（图形界面）、多语言。
+- M2 平台对接：**已完成并上线**（积分三接口 + 管理台充值页发布生产，端到端联调通过）。
+- M3 产品化：图形向导 `apd gui`、版本更新提示（latest.json 公告）与 Windows 打包脚本已就绪；
+  exe 实体包需一台 Windows 机器执行 `scripts/build-win.ps1` 产出。多语言待排期。
 - M4 扩面：iOS 版本白名单矩阵、回弹监测、远程停用开关。
 
-## Windows 打包（M3 起用）
+## Windows 打包
 
-```
-pyinstaller --onefile --name apd --collect-all pymobiledevice3 src/apple_preserve_data/cli.py
-```
-
-Windows 侧需要设备已安装 Apple Mobile Device Support（ iTunes/设备驱动自带 ），工具启动时自检 usbmuxd。
+在 Windows 机器上执行 `scripts/build-win.ps1`（PyInstaller 无法跨平台出 exe）。
+Windows 侧需要设备已安装 Apple Mobile Device Support（官网完整版 iTunes 自带）。
+详见 docs/M3-Windows打包与更新机制.md。
 
 ## 开发
 

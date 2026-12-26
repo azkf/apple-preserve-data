@@ -137,6 +137,14 @@ def verify(udid: str = typer.Option(..., "--udid")) -> None:
     typer.echo(json.dumps(asyncio.run(device.inspect(udid)), ensure_ascii=False, indent=2))
 
 
+@app.command()
+def gui() -> None:
+    """启动图形向导界面（推荐给门店操作员，命令行参数见各子命令 --help）。"""
+    _setup_logging()
+    from .gui import main as gui_main
+    gui_main()
+
+
 @app.command("qrcode")
 def qrcode_cmd() -> None:
     """显示充值用企业微信二维码（积分不足时）。"""

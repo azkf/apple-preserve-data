@@ -3,6 +3,8 @@ import sys
 
 # 主后端对外域名与平台同站（mdm.zeroonedefense.ltd 的 nginx 代理 /api/v1 到后端）
 APD_SERVER = os.environ.get("APD_SERVER", "https://mdm.zeroonedefense.ltd")
+# 版本公告文件，随前端站点发布（源文件在 web/mdmweb/public/apd/latest.json）
+APD_LATEST_URL = os.environ.get("APD_LATEST_URL", APD_SERVER + "/apd/latest.json")
 DATA_DIR = os.path.expanduser(
     "~/Library/Application Support/APD"
     if sys.platform == "darwin"

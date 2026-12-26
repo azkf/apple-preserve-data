@@ -10,6 +10,7 @@ dependencies = [
 
 [project.scripts]
 apd = "apple_preserve_data.cli:app"
+apd-gui = "apple_preserve_data.gui:main"
 
 [build-system]
 requires = ["setuptools>=68"]
