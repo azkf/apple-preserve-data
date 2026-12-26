@@ -35,8 +35,9 @@ async def inspect(udid: str | None = None) -> dict[str, Any]:
         info["profiles"] = sorted(profiles.get("ProfileList", {}))
         cc = await mc.get_cloud_configuration()
         info["cloud_configuration"] = cc
-        # 监管的落盘形态即设备端云端配置（含锁头名称/临时入网到期日等），有则为已监督
-        info["supervised"] = bool(cc)
+        # 清理后设备会重载一份不含监管字段的基础云端配置，因此以 IsSupervised 字段判定，
+        # 不能用"配置非空"当监督标志
+        info["supervised"] = bool(cc and cc.get("IsSupervised"))
     except Exception as exc:
         info["profiles_error"] = str(exc)
     return info

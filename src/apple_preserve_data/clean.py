@@ -148,6 +148,9 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False) -> dict[s
     state = await device.inspect(udid)
     result: dict[str, Any] = {"state_before": state, "steps": []}
 
+    if not state.get("supervised"):
+        return {**result, "ok": True, "state": "无监管残留，无需清理"}
+
     if not device.is_own_device(state):
         return {**result, "ok": False, "error": "设备上未发现本平台归属凭证（入网描述文件/云端配置），拒绝执行"}
 
