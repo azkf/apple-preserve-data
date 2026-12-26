@@ -43,7 +43,12 @@ apd verify --udid ...          # 独立复检（清理是否生效、有无回�
 
 ## Windows 打包
 
-在 Windows 机器上执行 `scripts/build-win.ps1`（PyInstaller 无法跨平台出 exe）。
+**推荐走云端自动打包**：GitHub 镜像仓 `github.com/azkf/apple-preserve-data` 已配置
+Actions（`.github/workflows/build-win.yml`）——在 Actions 页手动点"Run workflow"即出测试包
+（构建页底部下载 zip）；推 `v*` 标签（如 `git tag v0.1.0 && git push github v0.1.0`）
+则自动发布到仓库 Releases 页，直接拿下载地址。
+
+本机打包备选：在 Windows 机器上执行 `scripts/build-win.ps1`（PyInstaller 无法跨平台出 exe）。
 Windows 侧需要设备已安装 Apple Mobile Device Support（官网完整版 iTunes 自带）。
 详见 docs/M3-Windows打包与更新机制.md。
 

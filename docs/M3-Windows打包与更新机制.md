@@ -25,8 +25,12 @@
 
 ## 三、Windows 打包
 
-PyInstaller 只能在目标平台打出对应产物，**macOS 上无法交叉编译 exe**，必须在一台
-Windows 机器上执行 `scripts/build-win.ps1`。
+PyInstaller 只能在目标平台打出对应产物，**macOS 上无法交叉编译 exe**。两条路：
+
+1. **云端自动打包（主路）**：GitHub 镜像仓 `azkf/apple-preserve-data` 的 Actions 工作流
+   `build-windows`。手动触发 → 构建页下载 zip；推 `v*` 标签 → 自动发布到 Releases。
+   Gitee 的流水线（Gitee Go）没有 Windows 构建机，只能走 GitHub。
+2. **本机打包（备选）**：在一台 Windows 机器上执行 `scripts/build-win.ps1`。
 
 前置条件与限制：
 
