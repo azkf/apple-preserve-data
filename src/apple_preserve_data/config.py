@@ -14,4 +14,8 @@ SUPPORTED_BUILDS: set[str] = set()
 # 自家平台入网描述文件的标识前缀，清理前校验用（与后端 ConfigProfileService 保持一致）
 ENROLLMENT_PREFIX = "com.zeroone.mdm.apple.enroll."
 
+# 退网后描述文件列表为空，归属判定改用云端配置里的入网主机名与组织名关键词
+OWN_ENROLL_HOST = "zeroonedefense.ltd"
+OWN_ORG_NAMES = ["Zero One Defense", "零一防线"]
+
 OFFLINE_ALLOWED = os.environ.get("APD_OFFLINE") == "1"

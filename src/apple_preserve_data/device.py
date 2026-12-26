@@ -21,7 +21,7 @@ async def inspect(udid: str | None = None) -> dict[str, Any]:
     lockdown = await connect(udid)
     values = await lockdown.get_value()
     info: dict[str, Any] = {
-        "udid": lockdown.unique_device_id,
+        "udid": lockdown.identifier,
         "serial": values.get("SerialNumber"),
         "product": values.get("ProductType"),
         "ios_version": values.get("ProductVersion"),
@@ -45,3 +45,17 @@ async def inspect(udid: str | None = None) -> dict[str, Any]:
 def is_own_enrollment(profile_identifiers: list[str]) -> bool:
     from .config import ENROLLMENT_PREFIX
     return any(p.startswith(ENROLLMENT_PREFIX) for p in profile_identifiers)
+
+
+def is_own_device(inspect_state: dict) -> bool:
+    """判断设备归属本平台。退网后描述文件列表为空，因此以云端配置里的
+    入网地址与组织名为准，兼容仍挂着入网描述文件的情况。"""
+    from .config import ENROLLMENT_PREFIX, OWN_ENROLL_HOST, OWN_ORG_NAMES
+    if is_own_enrollment(inspect_state.get("profiles", [])):
+        return True
+    cc = inspect_state.get("cloud_configuration") or {}
+    url = str(cc.get("ConfigurationURL", ""))
+    if OWN_ENROLL_HOST in url:
+        return True
+    org = str(cc.get("OrganizationName", ""))
+    return any(name in org for name in OWN_ORG_NAMES)

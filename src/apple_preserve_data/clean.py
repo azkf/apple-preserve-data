@@ -21,9 +21,12 @@ from pymobiledevice3.services.mobile_config import MobileConfigService
 from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
 
 from . import device
-from .config import ENROLLMENT_PREFIX
 
 log = logging.getLogger("apd.clean")
+
+# M1 真机备份验证：监管残留落在配置域（24B156 / iOS 27.2.1 实测）
+SUPERVISION_DOMAIN = "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles"
+CC_PATH = "Library/ConfigurationProfiles/CloudConfigurationDetails.plist"
 
 
 async def try_clear_cloud_configuration(udid: str) -> dict[str, Any]:
@@ -31,8 +34,10 @@ async def try_clear_cloud_configuration(udid: str) -> dict[str, Any]:
     官方私有接口，pymobiledevice3 已封装 Get/SetCloudConfiguration）。
     先尝试直接清空/删除监督字段；若设备校验签名拒绝，再回落路线 B 备份恢复改写。
 
-    TODO(M1)：在真机上确认清空语义——SetCloudConfiguration({}) 是否等效移除、
-    还是必须删除特定键（OrganizationName / ProvisionalEnrollmentExpiry / 证书链字段）。
+    TODO(M1)：真机已实测——设备上已有云端配置时，任何 SetCloudConfiguration
+    都会被拒（CloudConfigurationAlreadyPresentError，要求先抹机），路线 A 在
+    已激活设备上走不通，实际清理以路线 B（备份恢复改写配置域）为主。
+    保留此尝试仅针对"无云端配置但仍有监管显示"的边缘形态。
     """
     lockdown = await device.connect(udid)
     mc = MobileConfigService(lockdown)
@@ -52,44 +57,76 @@ async def safety_backup(udid: str, out_dir: str) -> str:
     lockdown = await device.connect(udid)
     backups = Mobilebackup2Service(lockdown)
     os.makedirs(out_dir, exist_ok=True)
-    await backups.backup(out_dir)
+    await backups.backup(full=True, backup_directory=out_dir)
     return out_dir
 
 
-def build_min_restore_set(base_dir: str, udid: str, removals: list[str]) -> str:
-    """从设备自身备份（base_dir）裁剪出只含配置域的最小恢复集，
-    并把 Unique Identifier 等绑定字段改成目标设备。removals 为要清除的
-    描述文件标识列表。
+def build_min_restore_set(base_dir: str, replacements: dict[str, bytes], domain: str = SUPERVISION_DOMAIN) -> str:
+    """从设备自身备份（base_dir 为备份根，即包含 Info.plist/Manifest.db 的目录）
+    裁剪出只含目标域的最小恢复集，并把 replacements 中列出的域内文件替换为新内容。
 
-    TODO(M1)：确定监管残留实际落在哪些备份域（候选：入网描述文件域、
-    MCMeta、激活信息域），并用真机备份逐一验证。
+    真机验证（M1）：Manifest.db 中删除的域，设备端恢复时不会请求对应文件；
+    替换文件内容必须同步更新 Files.file 元数据归档里的 Size，否则设备校验失败。
+    恢复范围由清单裁剪天然限定，无需额外域参数。
     """
-    work = tempfile.mkdtemp(prefix="apd-restore-")
-    for name in ("Info.plist", "Manifest.db", "Manifest.plist", "Status.plist"):
+    work_root = tempfile.mkdtemp(prefix="apd-restore-")
+    udid = os.path.basename(base_dir.rstrip("/"))
+    work = os.path.join(work_root, udid)
+    os.makedirs(work)
+    db_src = os.path.join(work, "Manifest.db")
+    shutil.copy2(os.path.join(base_dir, "Manifest.db"), db_src)
+    for name in ("Info.plist", "Manifest.plist", "Status.plist"):
         src = os.path.join(base_dir, name)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(work, name))
-    info_path = os.path.join(work, "Info.plist")
-    if os.path.exists(info_path):
-        with open(info_path, "rb") as f:
-            info = plistlib.load(f)
-        info["Unique Identifier"] = udid
-        info["System Volume Information"] = {}
-        with open(info_path, "wb") as f:
-            plistlib.dump(info, f)
-    return work
+
+    import sqlite3
+
+    con = sqlite3.connect(db_src)
+    cur = con.execute("SELECT fileID, relativePath FROM Files WHERE domain=?", (domain,))
+    rows = {path: fid for fid, path in cur.fetchall()}
+    con.execute("DELETE FROM Files WHERE domain IS NULL OR domain != ?", (domain,))
+    for rel_path, content in replacements.items():
+        fid = rows.get(rel_path)
+        if not fid:
+            raise ValueError(f"域内不存在待替换文件: {rel_path}")
+        hash_dir = os.path.join(work, fid[:2])
+        os.makedirs(hash_dir, exist_ok=True)
+        file_path = os.path.join(hash_dir, fid)
+        with open(file_path, "wb") as f:
+            f.write(content)
+        meta = con.execute("SELECT file FROM Files WHERE fileID=?", (fid,)).fetchone()[0]
+        archived = plistlib.loads(meta)
+        archived["$objects"][1]["Size"] = len(content)
+        con.execute("UPDATE Files SET file=? WHERE fileID=?",
+                    (plistlib.dumps(archived, fmt=plistlib.FMT_BINARY), fid))
+    con.commit()
+    con.close()
+    for suffix in ("-wal", "-shm"):
+        leftover = db_src + suffix
+        if os.path.exists(leftover):
+            os.remove(leftover)
+    return work_root
 
 
 async def restore_min_set(udid: str, restore_dir: str, reboot: bool = True) -> dict[str, Any]:
     """把最小恢复集写回设备（不抹数据）。
 
-    TODO(M1)：对齐恢复消息参数（是否保数据、恢复系统域开关、重启时机）；
-    如上游 Mobilebackup2Service.restore 的参数面不够，需按其 DeviceLink
-    会话自行组装消息——这是 M1 的核心实验内容。
+    restore_dir 为 build_min_restore_set 返回的根目录（内含以 UDID 命名的子目录）。
+    skip_apps=True 避免触发 App Store 重装；remove=False 保证设备端不在清单内的
+    用户数据一律不动。参数面（system/settings 组合）以 M1 真机实验定稿。
     """
     lockdown = await device.connect(udid)
     backups = Mobilebackup2Service(lockdown)
-    await backups.restore(restore_dir, reboot=reboot)
+    await backups.restore(
+        restore_dir,
+        system=True,
+        reboot=reboot,
+        copy=False,
+        settings=True,
+        remove=False,
+        skip_apps=True,
+    )
     return {"ok": True}
 
 
@@ -98,8 +135,8 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False) -> dict[s
     state = await device.inspect(udid)
     result: dict[str, Any] = {"state_before": state, "steps": []}
 
-    if not device.is_own_enrollment(state.get("profiles", [])):
-        return {**result, "ok": False, "error": "设备上未发现本平台入网描述文件，拒绝执行"}
+    if not device.is_own_device(state):
+        return {**result, "ok": False, "error": "设备上未发现本平台归属凭证（入网描述文件/云端配置），拒绝执行"}
 
     cc = await try_clear_cloud_configuration(udid)
     result["steps"].append({"cloud_config": cc})
@@ -107,9 +144,12 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False) -> dict[s
         return {**result, "ok": True, "dry_run": True}
 
     if not cc.get("ok"):
-        # 路线 B：备份恢复改写 MCMeta/配置域（对应竞品 clearSupervision 模板）
-        removals = [p for p in state["profiles"] if p.startswith(ENROLLMENT_PREFIX)]
-        restore_dir = build_min_restore_set(backup_dir, state["udid"], removals)
+        # 路线 B（主路线，真机已证 A 被拒）：备份恢复改写配置域内的云端配置文件
+        base_dir = os.path.join(backup_dir, state["udid"])
+        restore_dir = build_min_restore_set(
+            base_dir,
+            replacements={CC_PATH: plistlib.dumps({})},
+        )
         result["steps"].append({"build_restore_set": restore_dir})
         await restore_min_set(udid, restore_dir)
         result["steps"].append({"restored": True})
