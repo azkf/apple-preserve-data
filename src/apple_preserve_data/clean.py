@@ -86,6 +86,19 @@ def build_min_restore_set(base_dir: str, replacements: dict[str, bytes], domain:
     cur = con.execute("SELECT fileID, relativePath FROM Files WHERE domain=?", (domain,))
     rows = {path: fid for fid, path in cur.fetchall()}
     con.execute("DELETE FROM Files WHERE domain IS NULL OR domain != ?", (domain,))
+    # 设备会按清单索要域内全部文件正文，未替换的必须原样在场（硬链接省时间）
+    for rel_path, fid in rows.items():
+        if rel_path in replacements:
+            continue
+        src = os.path.join(base_dir, fid[:2], fid)
+        if not os.path.exists(src):
+            continue  # 目录行等无正文条目
+        dst_dir = os.path.join(work, fid[:2])
+        os.makedirs(dst_dir, exist_ok=True)
+        try:
+            os.link(src, os.path.join(dst_dir, fid))
+        except OSError:
+            shutil.copy2(src, os.path.join(dst_dir, fid))
     for rel_path, content in replacements.items():
         fid = rows.get(rel_path)
         if not fid:
