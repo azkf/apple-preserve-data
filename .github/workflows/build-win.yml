@@ -25,7 +25,8 @@ jobs:
           pip install . pyinstaller
 
       # --copy-metadata 不可省：这些包在 import 时用 importlib.metadata 查自身版本，
-      # PyInstaller 默认不打 dist-info 元数据，缺了 exe 启动即崩（No package metadata was found）
+      # PyInstaller 默认不打 dist-info 元数据，缺了 exe 启动即崩（No package metadata was found）。
+      # 名单按 Windows 依赖树扫描得出：apple-compress 是 Mac 专属、Windows 装的是 lzfse，不能照搬 Mac 清单
       - name: 打包图形向导版
         run: >
           pyinstaller --noconfirm --clean
@@ -33,12 +34,9 @@ jobs:
           --windowed
           --collect-all pymobiledevice3
           --copy-metadata pyimg4
-          --copy-metadata apple-compress
           --copy-metadata hyperframe
           --copy-metadata MarkupSafe
-          --copy-metadata opentelemetry-api
           --copy-metadata prompt_toolkit
-          --copy-metadata urllib3
           --copy-metadata click
           entry_gui.py
 
