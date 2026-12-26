@@ -24,12 +24,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install . pyinstaller
 
+      # --copy-metadata 不可省：这些包在 import 时用 importlib.metadata 查自身版本，
+      # PyInstaller 默认不打 dist-info 元数据，缺了 exe 启动即崩（No package metadata was found）
       - name: 打包图形向导版
         run: >
           pyinstaller --noconfirm --clean
           --name "APD"
           --windowed
           --collect-all pymobiledevice3
+          --copy-metadata pyimg4
+          --copy-metadata apple-compress
+          --copy-metadata hyperframe
+          --copy-metadata MarkupSafe
+          --copy-metadata opentelemetry-api
+          --copy-metadata prompt_toolkit
+          --copy-metadata urllib3
+          --copy-metadata click
           entry_gui.py
 
       - name: 压缩产物
