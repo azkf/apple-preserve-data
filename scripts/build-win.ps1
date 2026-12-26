@@ -12,15 +12,15 @@ Set-Location $Root
 Write-Host "== 1/3 创建虚拟环境并安装依赖 =="
 if (-not (Test-Path ".venv")) { python -m venv .venv }
 & ".venv\Scripts\python.exe" -m pip install --upgrade pip
-& ".venv\Scripts\python.exe" -m pip install -e . pyinstaller
+& ".venv\Scripts\python.exe" -m pip install . pyinstaller
 
 Write-Host "== 2/3 PyInstaller 打包（只出图形向导版，命令行版不再对外分发）=="
-# pymobiledevice3 存在大量动态导入与数据文件，必须整包收集；入口直接指向 src 内模块
+# 入口必须走包外的 entry_gui.py：直接喂 gui.py 会丢包上下文，运行时报相对导入断链
 & ".venv\Scripts\pyinstaller.exe" --noconfirm --clean `
     --name "保资料下锁" `
     --windowed `
     --collect-all pymobiledevice3 `
-    src\apple_preserve_data\gui.py
+    entry_gui.py
 
 Write-Host "== 3/3 冒烟测试 =="
 Start-Process ".\dist\保资料下锁\保资料下锁.exe"
