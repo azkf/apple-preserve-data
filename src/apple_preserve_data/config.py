@@ -1,7 +1,8 @@
 import os
 import sys
 
-APD_SERVER = os.environ.get("APD_SERVER", "https://api.zeroonedefense.ltd")
+# 主后端对外域名与平台同站（mdm.zeroonedefense.ltd 的 nginx 代理 /api/v1 到后端）
+APD_SERVER = os.environ.get("APD_SERVER", "https://mdm.zeroonedefense.ltd")
 DATA_DIR = os.path.expanduser(
     "~/Library/Application Support/APD"
     if sys.platform == "darwin"
