@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.egg-info/
+backups/
+templates_store/
+.idea/
+.vscode/
+*.log
