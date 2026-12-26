@@ -14,7 +14,7 @@ if (-not (Test-Path ".venv")) { python -m venv .venv }
 & ".venv\Scripts\python.exe" -m pip install --upgrade pip
 & ".venv\Scripts\python.exe" -m pip install -e . pyinstaller
 
-Write-Host "== 2/3 PyInstaller 打包（图形向导 + 命令行两个产物）=="
+Write-Host "== 2/3 PyInstaller 打包（只出图形向导版，命令行版不再对外分发）=="
 # pymobiledevice3 存在大量动态导入与数据文件，必须整包收集；入口直接指向 src 内模块
 & ".venv\Scripts\pyinstaller.exe" --noconfirm --clean `
     --name "保资料下锁" `
@@ -22,15 +22,9 @@ Write-Host "== 2/3 PyInstaller 打包（图形向导 + 命令行两个产物）=
     --collect-all pymobiledevice3 `
     src\apple_preserve_data\gui.py
 
-& ".venv\Scripts\pyinstaller.exe" --noconfirm --clean `
-    --name "apd-cli" `
-    --console `
-    --collect-all pymobiledevice3 `
-    src\apple_preserve_data\cli.py
-
 Write-Host "== 3/3 冒烟测试 =="
 Start-Process ".\dist\保资料下锁\保资料下锁.exe"
 Write-Host "GUI 已启动：窗口正常出现即打包成功，直接关闭即可。"
-Write-Host "产物：dist\保资料下锁\（图形版）  dist\apd-cli\（命令行版）"
+Write-Host "产物：dist\保资料下锁\（图形版）"
 Write-Host "发布步骤：升版本号 -> 重新打包 -> exe 上传下载位置 ->"
 Write-Host "同步 web/mdmweb/public/apd/latest.json（version/url）-> 随前端发布上线。"
