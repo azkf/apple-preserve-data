@@ -8,9 +8,9 @@ import typer
 
 from . import clean, device
 from .config import OFFLINE_ALLOWED, SUPPORTED_BUILDS
-from .platform_api import authorize, report_result
+from .platform_api import authorize, credits, login, logout, me, report_result
 
-app = typer.Typer(help="保资料下锁·门店设备端工具")
+app = typer.Typer(help="保资料下锁·门店设备端工具（独立软件，账号复用 MDM 平台）")
 log = logging.getLogger("apd")
 
 
@@ -42,6 +42,44 @@ def inspect(udid: str = typer.Option(None, "--udid")) -> None:
     typer.echo(json.dumps(asyncio.run(device.inspect(udid)), ensure_ascii=False, indent=2))
 
 
+@app.command("login")
+def login_cmd(
+    username: str = typer.Option(None, "--user"),
+    password: str = typer.Option(None, "--password", help="不传则交互输入"),
+) -> None:
+    """用 MDM 平台账号登录本工具（口令按服务端口径加密传输）。"""
+    _setup_logging()
+    if not username:
+        username = typer.prompt("账号")
+    if not password:
+        password = typer.prompt("密码", hide_input=True)
+    try:
+        login(username, password)
+    except RuntimeError as exc:
+        typer.echo(f"登录失败：{exc}", err=True)
+        raise typer.Exit(4)
+    typer.echo(f"登录成功：{me().get('username', username)}")
+
+
+@app.command("logout")
+def logout_cmd() -> None:
+    """退出登录，清除本地会话。"""
+    logout()
+    typer.echo("已退出")
+
+
+@app.command()
+def whoami() -> None:
+    """查看当前登录账号。"""
+    typer.echo(json.dumps(me(), ensure_ascii=False, indent=2))
+
+
+@app.command()
+def balance() -> None:
+    """查询当前账号积分余额。"""
+    typer.echo(json.dumps(credits(), ensure_ascii=False, indent=2))
+
+
 @app.command("safety-backup")
 def safety_backup(
     udid: str = typer.Option(..., "--udid"),
@@ -57,30 +95,30 @@ def safety_backup(
 def clean_cmd(
     udid: str = typer.Option(..., "--udid"),
     backup_dir: str = typer.Option(..., "--backup-dir", help="safety-backup 的落盘目录"),
-    order: str = typer.Option(None, "--order", help="解绑工单号"),
-    token: str = typer.Option(None, "--token", help="管理台登录令牌"),
-    offline: bool = typer.Option(False, "--offline", help="仅研发自测：跳过平台授权"),
+    offline: bool = typer.Option(False, "--offline", help="仅研发自测：跳过登录与积分授权"),
+    yes: bool = typer.Option(False, "--yes", help="确认他平台设备的回弹风险，非交互执行"),
     dry_run: bool = typer.Option(False, "--dry-run", help="只生成最小恢复集，不写回设备"),
 ) -> None:
-    """执行设备端监管残留清理。"""
+    """执行设备端监管残留清理（扣 1 积分，失败自动退还）。"""
     _setup_logging()
     _guard(udid)
     if offline and not OFFLINE_ALLOWED:
         typer.echo("发布版本不允许 --offline。", err=True)
         raise typer.Exit(3)
+    nonce = None
     if not offline:
-        if not order or not token:
-            typer.echo("需要 --order 与 --token 向管理台申请授权。", err=True)
-            raise typer.Exit(3)
-        auth = authorize(udid, order, token)
-        log.info("平台授权通过，nonce 有效期 %s", auth.get("expires"))
-    result = asyncio.run(clean.run_clean(udid, backup_dir, dry_run=dry_run))
+        auth = authorize(udid)
+        nonce = auth.get("nonce")
+        log.info("积分授权通过，按次令牌有效期 %s", auth.get("expires"))
+    result = asyncio.run(clean.run_clean(udid, backup_dir, dry_run=dry_run, confirmed=yes))
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
-    if not offline and not dry_run:
+    if not offline and not dry_run and nonce:
         try:
-            report_result(udid, result, token)
+            report_result(udid, nonce, bool(result.get("ok")), {"steps": result.get("steps")})
         except Exception as exc:
-            log.warning("结果上报失败（不影响清理）: %s", exc)
+            log.warning("结果上报失败（不影响清理，服务端超时自动退还积分）: %s", exc)
+    if not result.get("ok"):
+        raise typer.Exit(5)
 
 
 @app.command()
@@ -88,6 +126,12 @@ def verify(udid: str = typer.Option(..., "--udid")) -> None:
     """复检清理结果与回弹情况。"""
     _setup_logging()
     typer.echo(json.dumps(asyncio.run(device.inspect(udid)), ensure_ascii=False, indent=2))
+
+
+@app.command("qrcode")
+def qrcode_cmd() -> None:
+    """显示充值用企业微信二维码（积分不足时）。"""
+    typer.echo("请添加官网页面所示企业微信联系充值积分：https://zeroonedefense.ltd")
 
 
 def main() -> None:

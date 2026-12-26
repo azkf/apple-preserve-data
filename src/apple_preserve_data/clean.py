@@ -143,16 +143,21 @@ async def restore_min_set(udid: str, restore_dir: str, reboot: bool = True) -> d
     return {"ok": True}
 
 
-async def run_clean(udid: str, backup_dir: str, dry_run: bool = False) -> dict[str, Any]:
-    """完整流程。backup_dir 为事先 safety_backup 的落盘目录。"""
+async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed: bool = False) -> dict[str, Any]:
+    """完整流程。backup_dir 为事先 safety_backup 的落盘目录。
+    confirmed=True 表示操作者已确认他平台设备的回弹风险。"""
     state = await device.inspect(udid)
     result: dict[str, Any] = {"state_before": state, "steps": []}
 
-    if not state.get("supervised"):
+    preflight = device.supervision_preflight(state)
+    result["preflight"] = preflight
+    if preflight["level"] == "no-supervision":
         return {**result, "ok": True, "state": "无监管残留，无需清理"}
-
-    if not device.is_own_device(state):
-        return {**result, "ok": False, "error": "设备上未发现本平台归属凭证（入网描述文件/云端配置），拒绝执行"}
+    if preflight["level"] == "foreign" and not confirmed:
+        return {**result, "ok": False,
+                "error": f"设备监管方为「{preflight['organization']}」，非本平台入网。"
+                         "若该设备仍在对方 ABM 名下，清理后联网会被重新拉回监管。"
+                         "确认承担此风险请加 --yes"}
 
     cc = await try_clear_cloud_configuration(udid)
     result["steps"].append({"cloud_config": cc})

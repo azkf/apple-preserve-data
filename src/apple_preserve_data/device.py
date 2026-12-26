@@ -48,15 +48,19 @@ def is_own_enrollment(profile_identifiers: list[str]) -> bool:
     return any(p.startswith(ENROLLMENT_PREFIX) for p in profile_identifiers)
 
 
-def is_own_device(inspect_state: dict) -> bool:
-    """判断设备归属本平台。退网后描述文件列表为空，因此以云端配置里的
-    入网地址与组织名为准，兼容仍挂着入网描述文件的情况。"""
-    from .config import ENROLLMENT_PREFIX, OWN_ENROLL_HOST, OWN_ORG_NAMES
-    if is_own_enrollment(inspect_state.get("profiles", [])):
-        return True
+def supervision_preflight(inspect_state: dict) -> dict[str, Any]:
+    """清理前置体检三态：
+    - no-supervision：无监管残留，直接跳过；
+    - own：云端配置指向自家平台入网（历史设备），放行；
+    - foreign：他组织设备，可能仍在对方 ABM 名下、清理后会回弹，需操作者确认。
+    """
+    from .config import OWN_ENROLL_HOST, OWN_ORG_NAMES
     cc = inspect_state.get("cloud_configuration") or {}
+    if not cc.get("IsSupervised"):
+        return {"level": "no-supervision"}
     url = str(cc.get("ConfigurationURL", ""))
-    if OWN_ENROLL_HOST in url:
-        return True
-    org = str(cc.get("OrganizationName", ""))
-    return any(name in org for name in OWN_ORG_NAMES)
+    org = str(cc.get("OrganizationName", "")) or "未知组织"
+    if is_own_enrollment(inspect_state.get("profiles", [])) \
+            or OWN_ENROLL_HOST in url or any(name in org for name in OWN_ORG_NAMES):
+        return {"level": "own"}
+    return {"level": "foreign", "organization": org, "configuration_url": url}
