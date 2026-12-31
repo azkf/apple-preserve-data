@@ -9,3 +9,7 @@ templates_store/
 .idea/
 .vscode/
 *.log
+
+# 样板清单是从一台真实设备备份里取的，Info.plist 含该机的 UDID/序列号/IMEI 与已装应用清单，
+# 不进仓库；打包时本机放着即可（pyproject 的 package-data 已带上），新克隆需另行取一份。
+src/apple_preserve_data/templates/

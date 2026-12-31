@@ -12,7 +12,7 @@ import re
 import urllib.request
 
 from . import __version__
-from .config import APD_LATEST_URL
+from . import config
 
 
 def _version_key(v: str) -> tuple[int, ...]:
@@ -21,7 +21,7 @@ def _version_key(v: str) -> tuple[int, ...]:
 
 
 def fetch_latest(timeout: int = 10) -> dict:
-    with urllib.request.urlopen(APD_LATEST_URL, timeout=timeout) as resp:
+    with urllib.request.urlopen(config.APD_LATEST_URL, timeout=timeout) as resp:
         return json.loads(resp.read())
 
 

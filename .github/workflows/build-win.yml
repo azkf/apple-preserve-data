@@ -32,6 +32,7 @@ jobs:
           pyinstaller --noconfirm --clean
           --name "APD"
           --windowed
+          --add-data "src\apple_preserve_data\assets;apple_preserve_data\assets"
           --collect-all pymobiledevice3
           --copy-metadata pyimg4
           --copy-metadata hyperframe

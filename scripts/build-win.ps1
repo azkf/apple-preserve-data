@@ -19,6 +19,7 @@ Write-Host "== 2/3 PyInstaller 打包（只出图形向导版，命令行版不�
 & ".venv\Scripts\pyinstaller.exe" --noconfirm --clean `
     --name "保资料下锁" `
     --windowed `
+    --add-data "src\apple_preserve_data\assets;apple_preserve_data\assets" `
     --collect-all pymobiledevice3 `
     --copy-metadata pyimg4 `
     --copy-metadata hyperframe `

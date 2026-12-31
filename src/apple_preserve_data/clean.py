@@ -10,6 +10,7 @@ M1 阶段目标：在自家测试机上确定三个原语——
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import plistlib
@@ -17,6 +18,8 @@ import shutil
 import tempfile
 from typing import Any
 
+from pymobiledevice3.services.diagnostics import DiagnosticsService
+from pymobiledevice3.services.mobile_activation import MobileActivationService
 from pymobiledevice3.services.mobile_config import MobileConfigService
 from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
 
@@ -27,6 +30,10 @@ log = logging.getLogger("apd.clean")
 # M1 真机备份验证：监管残留落在配置域（24B156 / iOS 27.2.1 实测）
 SUPERVISION_DOMAIN = "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles"
 CC_PATH = "Library/ConfigurationProfiles/CloudConfigurationDetails.plist"
+# 配置域在设备快照流里的路径特征（流里只带容器标识，不带域名前缀）
+CC_STREAM_MARK = "systemgroup.com.apple.configurationprofiles"
+# 样板清单：一台已备份设备的 Manifest 四件套，用于"模板欺骗"式增量备份
+TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "ios_backup")
 
 
 async def try_clear_cloud_configuration(udid: str) -> dict[str, Any]:
@@ -59,6 +66,183 @@ async def safety_backup(udid: str, out_dir: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
     await backups.backup(full=True, backup_directory=out_dir)
     return out_dir
+
+
+def _fast_parent(backup_dir: str) -> str:
+    """快速通道伪造备份的独立父目录，避免覆盖用户已有的全量备份 backup_dir/<udid>。
+    backup() 会把结果再嵌一层 <parent>/<udid>，与 build_min_restore_set 期望一致。"""
+    return os.path.join(backup_dir, ".apd_fast")
+
+
+def prepare_template_backup(backup_dir: str, udid: str) -> str:
+    """用样板清单伪造一个"已有备份"目录（P4 手法）。
+
+    设备走增量协议时会先读电脑侧清单再比对：样板里删掉了配置域条目，
+    设备就会把配置域文件重新发过来；其余条目保留并预建空占位文件，
+    设备认为已备份过直接跳过——实测 30 秒级拿到配置域全部正文文件，
+    无需全量备份。落在独立父目录 .apd_fast 下，返回设备备份目录
+    <backup_dir>/.apd_fast/<udid>。
+
+    备份协议只认 父目录/<UDID> 这一落点，无法在暂存名上跑，因此上一次
+    的成果先挪到 <UDID>.prev 保管：真机踩坑——设备停在设置向导时增量备份
+    会被拒（MBErrorDomain/212），若原地重建会把上次成功抓取的文件连带清掉，
+    恢复回写就没有数据基础了。成功由 caller 删除 .prev，失败由 caller 还原。"""
+    parent = _fast_parent(backup_dir)
+    work = os.path.join(parent, udid)
+    prev = work + ".prev"
+    shutil.rmtree(prev, ignore_errors=True)
+    if os.path.isdir(work):
+        os.rename(work, prev)
+    os.makedirs(work)
+    for name in ("Manifest.plist", "Status.plist", "Info.plist", "Manifest.db"):
+        shutil.copy2(os.path.join(TEMPLATE_DIR, name), work)
+    import sqlite3
+
+    db = os.path.join(work, "Manifest.db")
+    con = sqlite3.connect(db)
+    con.execute("DELETE FROM Files WHERE domain=?", (SUPERVISION_DOMAIN,))
+    con.commit()
+    fids = [r[0] for r in con.execute(
+        "SELECT fileID FROM Files WHERE fileID IS NOT NULL").fetchall()]
+    con.close()
+    empty = os.path.join(work, ".empty")
+    open(empty, "wb").close()
+    for fid in fids:
+        if len(fid) < 2:
+            continue
+        hash_dir = os.path.join(work, fid[:2])
+        os.makedirs(hash_dir, exist_ok=True)
+        p = os.path.join(hash_dir, fid)
+        if not os.path.exists(p):
+            os.link(empty, p)
+    os.remove(empty)
+    return work
+
+
+def _prev_path(work: str) -> str:
+    return work + ".prev"
+
+
+def commit_template_backup(work: str) -> None:
+    """增量备份成功后丢弃上一次的保管目录。"""
+    shutil.rmtree(_prev_path(work), ignore_errors=True)
+
+
+def rollback_template_backup(work: str) -> str | None:
+    """增量备份失败：清掉半成品，把上一次的成功抓取还原回来。"""
+    prev = _prev_path(work)
+    shutil.rmtree(work, ignore_errors=True)
+    if os.path.isdir(prev):
+        os.rename(prev, work)
+        return work
+    return None
+
+
+def last_fast_backup(backup_dir: str, udid: str) -> str | None:
+    """复用上一次快速通道抓好的配置域备份目录（含 CC 正文才算可用）。"""
+    work = os.path.join(_fast_parent(backup_dir), udid)
+    if os.path.exists(os.path.join(work, "Manifest.db")) and _cc_body_ready(work):
+        return work
+    return None
+
+
+def _cc_body_ready(work_dir: str) -> bool:
+    """校验增量备份确实拿到了云端配置文件正文（编号=域名-路径的 SHA1）。"""
+    fid = hashlib.sha1(f"{SUPERVISION_DOMAIN}-{CC_PATH}".encode()).hexdigest()
+    p = os.path.join(work_dir, fid[:2], fid)
+    return os.path.exists(p) and os.path.getsize(p) > 0
+
+
+SETUP_NOT_FINISHED_MARKS = ("MBErrorDomain/212", "Unable to backup until Setup is finished")
+
+
+def is_setup_blocked_error(exc: BaseException) -> bool:
+    """设备停在设置向导未走完时不受理备份（真机实测 MBErrorDomain/212）。"""
+    text = str(exc)
+    return any(mark in text for mark in SETUP_NOT_FINISHED_MARKS)
+
+
+async def fetch_cc_via_template(udid: str, backup_dir: str) -> str:
+    """P4+P5：伪造增量目录后跑增量备份，只收配置域文件正文。
+
+    失败或没拿到目标文件正文时清掉半成品、还原上一次的成功抓取，
+    并把"设备停在设置向导不受理备份"翻译成可读中文。"""
+    parent = _fast_parent(backup_dir)
+    work = prepare_template_backup(backup_dir, udid)
+    lockdown = await device.connect(udid)
+    backups = Mobilebackup2Service(lockdown)
+
+    def keep(bf) -> bool:
+        return CC_STREAM_MARK in ((bf.file_name or "") + "|" + (bf.device_name or ""))
+
+    try:
+        await backups.backup(full=False, backup_directory=parent, filter_callback=keep)
+        if not _cc_body_ready(work):
+            raise RuntimeError("增量备份未回传 CloudConfigurationDetails.plist 正文")
+    except Exception as exc:  # noqa: BLE001
+        rollback_template_backup(work)
+        if is_setup_blocked_error(exc):
+            raise RuntimeError(
+                "设备当前停在设置向导（系统不受理备份）。"
+                "若设备此前已用本工具抓取过配置域，将直接复用旧抓取继续；否则请先走完设备上的设置流程。"
+            ) from exc
+        raise
+    commit_template_backup(work)
+    return work
+
+
+def zeroed_domain_plists(base_dir: str, domain: str = SUPERVISION_DOMAIN) -> dict[str, bytes]:
+    """列出备份清单里配置域全部有正文的 plist，逐一给出"归零"内容。
+
+    真机踩坑（iPad / 23H131）：只替换 CloudConfigurationDetails 一个文件时，
+    用户设置缓存与限制事件日志（UserSettings / MCSettingsEvents / MCProfileEvents
+    等）仍是上一轮托管的内容原样写回，设备重启后卡在"正在设置设备管理服务"。
+    因此整个配置域一律写成空状态，让 profiled 从零重算。
+    PayloadManifest 保留空结构写法，其余写空字典。"""
+    import sqlite3
+
+    con = sqlite3.connect(os.path.join(base_dir, "Manifest.db"))
+    rows = con.execute(
+        "SELECT fileID, relativePath FROM Files WHERE domain=?", (domain,)).fetchall()
+    con.close()
+    replacements: dict[str, bytes] = {}
+    for fid, rel in rows:
+        if not rel or not rel.endswith(".plist"):
+            continue
+        p = os.path.join(base_dir, fid[:2], fid)
+        if not (os.path.exists(p) and os.path.getsize(p) > 0):
+            continue  # 无正文的行不新写文件，避免在设备端凭空造文件
+        if rel.endswith("PayloadManifest.plist"):
+            replacements[rel] = plistlib.dumps({"HiddenProfiles": [], "OrderedProfiles": []})
+        else:
+            replacements[rel] = plistlib.dumps({})
+    if CC_PATH not in replacements:
+        raise RuntimeError("备份清单里缺少 CloudConfigurationDetails.plist 正文，不能作为回写基础")
+    return replacements
+
+
+def resolve_backup(backup_dir: str, udid: str) -> str | None:
+    """在 backup_dir 里找一份可用备份（含 Manifest.db 的目录），找不到返回 None。
+
+    依次尝试：backup_dir 本身（CLI 直接把 safety-backup 落盘目录传进来的场景）、
+    名为 <UDID> 的子目录（历史备份落点）、<UDID>_<时间戳> 中最新的一份
+    （GUI 备份按钮的落点）。"""
+    def usable(path: str) -> bool:
+        return os.path.exists(os.path.join(path, "Manifest.db"))
+
+    if usable(backup_dir):
+        return backup_dir
+    if not os.path.isdir(backup_dir):
+        return None
+    cands = [p for name in os.listdir(backup_dir)
+             if (name == udid or name.startswith(udid + "_"))
+             and usable(p := os.path.join(backup_dir, name))]
+    if not cands:
+        return None
+    exact = os.path.join(backup_dir, udid)
+    if exact in cands:
+        return exact
+    return max(cands, key=os.path.getmtime)
 
 
 def build_min_restore_set(base_dir: str, replacements: dict[str, bytes], domain: str = SUPERVISION_DOMAIN) -> str:
@@ -143,8 +327,58 @@ async def restore_min_set(udid: str, restore_dir: str, reboot: bool = True) -> d
     return {"ok": True}
 
 
-async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed: bool = False) -> dict[str, Any]:
-    """完整流程。backup_dir 为事先 safety_backup 的落盘目录。
+async def finalize_activation(udid: str) -> dict[str, Any]:
+    """激活收尾（真机验证 2026-12-29，iPadOS 26.7.3）：配置域归零写回并重启后，
+    设备可能卡在"正在设置设备管理服务"。反激活 → 主机代理苹果激活握手 → 主机
+    通过诊断通道远程重启设备（重启是设置走完的必要条件，真机验证手动重启有效），
+    设备即可带着资料完成进入桌面。激活报文由本机直连 albert.apple.com 发出，
+    设备侧无需联网。"""
+    lockdown = await device.connect(udid)
+    ma = MobileActivationService(lockdown)
+    before = await ma.state()
+    if before != "Unactivated":
+        await ma.deactivate()
+        deadline = asyncio.get_event_loop().time() + 120
+        reached = False
+        while asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(3)
+            try:
+                if await ma.state() == "Unactivated":
+                    reached = True
+                    break
+            except Exception:  # noqa: BLE001 反激活瞬间服务短暂不可达
+                continue
+        if not reached:
+            return {"ok": False, "before": before,
+                    "error": "反激活后 2 分钟设备仍未进入未激活状态，请重启设备后重试收尾步骤"}
+    await asyncio.wait_for(ma.activate(skip_apple_id_query=True), 150)
+    after = await ma.state()
+    auto_reboot = False
+    if after == "Activated":
+        auto_reboot = await reboot_via_diagnostics(udid)
+    return {"ok": after == "Activated", "before": before, "after": after,
+            "auto_reboot": auto_reboot, "need_user_reboot": not auto_reboot}
+
+
+async def reboot_via_diagnostics(udid: str) -> bool:
+    """诊断通道远程重启。真机注意：设备是在服务连接断开后才真正重启，
+    发出 Restart 请求必须关闭服务才算完成；失败不抛异常，交上层回落手动重启。"""
+    try:
+        lockdown = await device.connect(udid)
+        diag = DiagnosticsService(lockdown)
+        await diag.restart()
+        await diag.close()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("诊断通道远程重启失败: %s", exc)
+        return False
+
+
+async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed: bool = False, try_fast: bool = True) -> dict[str, Any]:
+    """完整流程。backup_dir 为备份根目录（也可直接传某次 safety_backup 的落盘目录）。
+    优先走"模板欺骗"增量备份快速拿到配置域（无需全量备份，try_fast=True）；
+    快速通道失败再复用电脑侧已有备份；两者都不可用则返回 need_backup=True，
+    交由上层询问用户是否先做全量备份。
     confirmed=True 表示操作者已确认他平台设备的回弹风险。"""
     state = await device.inspect(udid)
     result: dict[str, Any] = {"state_before": state, "steps": []}
@@ -161,19 +395,81 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed
 
     cc = await try_clear_cloud_configuration(udid)
     result["steps"].append({"cloud_config": cc})
+    restored = False
     if dry_run:
         return {**result, "ok": True, "dry_run": True}
 
     if not cc.get("ok"):
-        # 路线 B（主路线，真机已证 A 被拒）：备份恢复改写配置域内的云端配置文件
-        base_dir = os.path.join(backup_dir, state["udid"])
-        restore_dir = build_min_restore_set(
-            base_dir,
-            replacements={CC_PATH: plistlib.dumps({})},
-        )
-        result["steps"].append({"build_restore_set": restore_dir})
+        # 路线 B（主路线，真机已证 A 被拒）：备份恢复把整个配置域写回空状态。
+        # 真机踩坑（23H131）：只清 CloudConfigurationDetails 一个文件，
+        # 其余托管状态缓存原样回写，设备会卡在"正在设置设备管理服务"，故全域归零。
+        base_dir = None
+        if try_fast:
+            # 先试"模板欺骗"快速通道：伪造增量目录 + 增量备份，只回传配置域，约 30 秒
+            try:
+                base_dir = await fetch_cc_via_template(udid, backup_dir)
+                result["steps"].append({"fast_backup": base_dir})
+            except Exception as exc:  # noqa: BLE001 快速通道失败退回复用旧抓取/全量备份
+                result["steps"].append({"fast_backup_failed": str(exc)})
+                base_dir = None
+        if base_dir is None:
+            base_dir = last_fast_backup(backup_dir, state["udid"])
+            if base_dir:
+                result["steps"].append({"reuse_fast_backup": base_dir})
+        setup_blocked = any("设置向导" in str(s.get("fast_backup_failed", ""))
+                            for s in result["steps"])
+        if base_dir is None:
+            base_dir = resolve_backup(backup_dir, state["udid"])
+        if base_dir is None:
+            return {**result, "ok": False, "need_backup": True,
+                    "setup_blocked": setup_blocked,
+                    "error": "设备当前不受理备份，且电脑侧未找到可用备份，无法继续清理。"
+                             "若设备停在设置向导，请先走完设置流程；或先完成一次全量备份再继续清理。"
+                             if setup_blocked else
+                             "电脑侧未找到可用备份，本次清理需要设备全量备份作为数据基础。"
+                             "可选择先完成一次全量备份再继续清理。"}
+        try:
+            replacements = zeroed_domain_plists(base_dir)
+        except RuntimeError as exc:
+            return {**result, "ok": False, "need_backup": True,
+                    "error": f"备份不可用：{exc}，需要重新抓取或全量备份。"}
+        restore_dir = build_min_restore_set(base_dir, replacements=replacements)
+        result["steps"].append({"build_restore_set": restore_dir,
+                                "zeroed_plists": len(replacements)})
         await restore_min_set(udid, restore_dir)
+        restored = True
         result["steps"].append({"restored": True})
-    await asyncio.sleep(90)
-    result["state_after"] = await device.inspect(udid)
-    return {**result, "ok": True}
+    # 恢复后设备自动重启，轮询复检直到设备回到 USB 视野（最长 5 分钟）
+    state_after = None
+    deadline = asyncio.get_event_loop().time() + 300
+    while asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(20)
+        try:
+            state_after = await device.inspect(udid)
+            break
+        except Exception:  # noqa: BLE001 设备还在重启中
+            continue
+    if state_after is None:
+        return {**result, "ok": False,
+                "error": "恢复已执行，但 5 分钟内未等到设备回到电脑，无法复检，请联系技术支持。"}
+    if restored:
+        # 激活收尾只在真正做过备份回写的分支执行，避免对健康设备无谓反激活
+        try:
+            fin = await finalize_activation(udid)
+        except Exception as exc:  # noqa: BLE001
+            fin = {"ok": False, "error": str(exc)}
+        result["steps"].append({"activation_finalize": fin})
+        if fin.get("ok"):
+            result["auto_rebooted"] = bool(fin.get("auto_reboot"))
+            result["need_user_reboot"] = bool(fin.get("need_user_reboot"))
+        else:
+            result["finalize_error"] = fin.get("error", "激活收尾未完成")
+    result["state_after"] = state_after
+    ok = not state_after.get("supervised")
+    result["state"] = ("清理完成，复检无监管残留" if ok
+                       else "恢复已执行，但复检仍存在监管残留")
+    if ok and result.get("auto_rebooted"):
+        result["state"] += "；激活收尾已完成，设备已自动重启，稍候走完设置即进入桌面"
+    elif ok and result.get("need_user_reboot"):
+        result["state"] += "；激活收尾已完成，请手动重启设备一次，再让其走完设置"
+    return {**result, "ok": ok}

@@ -1,6 +1,6 @@
 [project]
 name = "apple-preserve-data"
-version = "0.1.1"
+version = "0.2.0"
 description = "保资料下锁·门店设备端工具：清理已退管 iPhone/iPad 本地的监管残留（仅处理自家 MDM 平台入网的设备）"
 requires-python = ">=3.10"
 dependencies = [
@@ -18,3 +18,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+apple_preserve_data = ["assets/*.png", "templates/ios_backup/*"]

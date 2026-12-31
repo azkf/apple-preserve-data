@@ -1,8 +1,8 @@
 """云服务对接：账号登录（复用平台账号体系）、积分查询、按次授权与结果上报。
 
-接口契约见 docs/M2-独立产品方案.md；登录口径对齐主后端源码：
-口令信封 = "enc:v1:" + Base64(RSA-OAEP(SHA-256, MGF1-SHA256, 明文))，
-号牌来自 GET /api/v1/auth/password-key（5 分钟、一次一用）。
+接口契约见 docs/M2-独立产品方案.md；登录口径对齐管理台前端 mdm.ts：
+口令信封 = "enc:v1:" + Base64(RSA-OAEP(SHA-256, MGF1-SHA256, JSON({"n":号牌,"p":明文})))，
+号牌来自 GET /api/v1/auth/password-key（5 分钟、一次一用），必须放进密文里随口令一起提交。
 """
 
 from __future__ import annotations
@@ -15,7 +15,8 @@ import urllib.error
 import urllib.request
 import uuid
 
-from .config import APD_SERVER, DATA_DIR
+from . import config
+from .config import DATA_DIR
 
 SESSION_PATH = os.path.join(DATA_DIR, "session.json")
 
@@ -38,7 +39,7 @@ def _request(path: str, payload: dict | None = None, token: str | None = None, m
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(APD_SERVER + path, data=data, headers=headers,
+    req = urllib.request.Request(config.APD_SERVER + path, data=data, headers=headers,
                                  method=method or ("POST" if data is not None else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -53,23 +54,34 @@ def _request(path: str, payload: dict | None = None, token: str | None = None, m
     return body.get("data") or {}
 
 
-def _wrap_password(public_key_pem: str, password: str) -> str:
+def _wrap_password(public_key_pem: str, password: str, nonce: str) -> str:
     from cryptography.hazmat.primitives.asymmetric import padding
     from cryptography.hazmat.primitives import hashes, serialization
     public_key = serialization.load_pem_public_key(public_key_pem.encode())
+    payload = json.dumps({"n": nonce, "p": password}, separators=(",", ":")).encode()
     ciphertext = public_key.encrypt(
-        password.encode(),
+        payload,
         padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),
                      algorithm=hashes.SHA256(), label=None),
     )
     return "enc:v1:" + base64.b64encode(ciphertext).decode()
 
 
+def captcha_get() -> dict:
+    """生成滑块验证码（底图/拼图 base64 与 id），登录被要求二次验证时使用。"""
+    return _request("/api/v1/auth/captcha", {})
+
+
+def captcha_check(captcha_id: str, track: dict) -> dict:
+    """提交滑块拖动轨迹，通过后返回一次性 captchaToken（登录接口凭此再试）。"""
+    return _request("/api/v1/auth/captcha/check", {"id": captcha_id, "track": track})
+
+
 def login(username: str, password: str, captcha_token: str | None = None) -> dict:
     key = _request("/api/v1/auth/password-key")
     token = _request("/api/v1/auth/login", {
         "username": username,
-        "password": _wrap_password(key["publicKeyPem"], password),
+        "password": _wrap_password(key["publicKeyPem"], password, key["nonce"]),
         "captchaToken": captcha_token,
     })
     os.makedirs(DATA_DIR, exist_ok=True)
