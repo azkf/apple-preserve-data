@@ -32,6 +32,12 @@ SUPERVISION_DOMAIN = "SysSharedContainerDomain-systemgroup.com.apple.configurati
 CC_PATH = "Library/ConfigurationProfiles/CloudConfigurationDetails.plist"
 # 配置域在设备快照流里的路径特征（流里只带容器标识，不带域名前缀）
 CC_STREAM_MARK = "systemgroup.com.apple.configurationprofiles"
+# 照片视频域（相册库正文所在）。真机踩坑（2027-01-02）两条定论：
+# ①回写清单完全不含该域时，设备恢复按"照片为空"重建相册库（洗照片）；
+# ②回写该域任何文件正文又会触发 iOS 媒体重新入库，入库对相似图去重，
+#   连拍近似图会被削成空壳（白图+云朵）。定稿方案：清单里只保留该域的
+#   目录行"在场"，一个文件都不回写，设备相册库与文件原样不动。
+MEDIA_DOMAIN = "CameraRollDomain"
 # 样板清单：一台已备份设备的 Manifest 四件套，用于"模板欺骗"式增量备份
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "ios_backup")
 
@@ -80,7 +86,8 @@ def prepare_template_backup(backup_dir: str, udid: str) -> str:
     设备走增量协议时会先读电脑侧清单再比对：样板里删掉了配置域条目，
     设备就会把配置域文件重新发过来；其余条目保留并预建空占位文件，
     设备认为已备份过直接跳过——实测 30 秒级拿到配置域全部正文文件，
-    无需全量备份。落在独立父目录 .apd_fast 下，返回设备备份目录
+    无需全量备份（照片域不回写文件，正文也无须抓取，见 MEDIA_DOMAIN
+    注释）。落在独立父目录 .apd_fast 下，返回设备备份目录
     <backup_dir>/.apd_fast/<udid>。
 
     备份协议只认 父目录/<UDID> 这一落点，无法在暂存名上跑，因此上一次
@@ -154,6 +161,66 @@ def _cc_body_ready(work_dir: str) -> bool:
 
 
 SETUP_NOT_FINISHED_MARKS = ("MBErrorDomain/212", "Unable to backup until Setup is finished")
+
+
+MEDIA_EXT = (".jpg", ".jpeg", ".heic", ".heif", ".png", ".tiff", ".gif", ".mov", ".mp4")
+
+
+async def media_inventory(udid: str) -> dict[str, Any]:
+    """相册在场性清点（只读）：数 /DCIM 的媒体文件与总字节，读相册库登记的资产条数。
+    用于清理前后对比——照片域只声明在场不回写文件，正常应逐项相等。"""
+    from pymobiledevice3.services.afc import AfcService
+    import sqlite3
+
+    lockdown = await device.connect(udid)
+    async with AfcService(lockdown) as afc:
+        files = 0
+        total = 0
+
+        async def walk(d: str, depth: int) -> None:
+            nonlocal files, total
+            try:
+                entries = await afc.listdir(d)
+            except Exception:  # noqa: BLE001 目录不存在按空计
+                return
+            for e in entries:
+                p = d + "/" + e
+                if e.lower().endswith(MEDIA_EXT):
+                    files += 1
+                    try:
+                        total += (await afc.stat(p)).get("st_size", 0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif depth > 0 and not e.startswith("."):
+                    await walk(p, depth - 1)
+        await walk("/DCIM", 3)
+        assets = None
+        try:
+            import tempfile as _tf
+            with _tf.TemporaryDirectory(prefix="apd-inv-") as t:
+                local = os.path.join(t, "p.db")
+                await afc.pull("/PhotoData/Photos.sqlite", local)
+                con = sqlite3.connect(f"file:{local}?mode=ro", uri=True)
+                assets = con.execute("SELECT COUNT(*) FROM ZASSET").fetchone()[0]
+                con.close()
+        except Exception as exc:  # noqa: BLE001 库文件读不到不算清点失败
+            log.debug("相册库读取失败: %s", exc)
+        return {"files": files, "bytes": total, "assets": assets}
+
+
+def media_inventory_verdict(before: dict[str, Any] | None,
+                            after: dict[str, Any] | None) -> str | None:
+    """对比两轮清点，异常返回操作员可读提示，正常返回 None。"""
+    if not before or not after:
+        return None
+    if after["files"] < before["files"] or after["bytes"] < before["bytes"]:
+        return ("相册文件数量与清理前不一致，请勿在相册中删除任何图片，"
+                "先联系技术支持核对")
+    if (before.get("assets") is not None and after.get("assets") is not None
+            and after["assets"] < before["assets"]):
+        return ("相册条目数与清理前不一致，请勿在相册中删除任何图片，"
+                "先联系技术支持核对")
+    return None
 
 
 def is_setup_blocked_error(exc: BaseException) -> bool:
@@ -245,13 +312,24 @@ def resolve_backup(backup_dir: str, udid: str) -> str | None:
     return max(cands, key=os.path.getmtime)
 
 
-def build_min_restore_set(base_dir: str, replacements: dict[str, bytes], domain: str = SUPERVISION_DOMAIN) -> str:
+def build_min_restore_set(base_dir: str, replacements: dict[str, bytes],
+                          domain: str = SUPERVISION_DOMAIN,
+                          keep_domains: tuple[str, ...] = (SUPERVISION_DOMAIN, MEDIA_DOMAIN)) -> str:
     """从设备自身备份（base_dir 为备份根，即包含 Info.plist/Manifest.db 的目录）
-    裁剪出只含目标域的最小恢复集，并把 replacements 中列出的域内文件替换为新内容。
+    裁剪出只含 keep_domains 的回写集，并把 replacements 中列出的域内文件替换为新内容。
 
     真机验证（M1）：Manifest.db 中删除的域，设备端恢复时不会请求对应文件；
     替换文件内容必须同步更新 Files.file 元数据归档里的 Size，否则设备校验失败。
-    恢复范围由清单裁剪天然限定，无需额外域参数。
+    真机踩坑（2027-01-02）定稿的清单规则：
+      1. 照片域必须在清单里"在场"（哪怕只有目录行），完全缺席时设备恢复会把
+         相册重建为空（洗照片）；
+      2. 照片域一律不回写文件行——iOS 恢复只要收到媒体文件就重新入库，入库自带
+         相似图去重（同日第二个坑：连拍近似图资源行被削成空壳，相册显示白图+
+         云朵标记）。设备自己的相册库与照片文件不在清单里，remove=False 时
+         一律原样不动，也就不会触发重建；
+      3. 其余保留域内"列了行却没落正文"的非目录行必须删，否则设备拒收整份
+         备份（MBErrorDomain/205）；目录行一律保留，删了设备不建父目录，
+         恢复中途写文件报缺路径（MBErrorDomain/4）。
     """
     work_root = tempfile.mkdtemp(prefix="apd-restore-")
     udid = os.path.basename(base_dir.rstrip("/"))
@@ -269,10 +347,29 @@ def build_min_restore_set(base_dir: str, replacements: dict[str, bytes], domain:
     con = sqlite3.connect(db_src)
     cur = con.execute("SELECT fileID, relativePath FROM Files WHERE domain=?", (domain,))
     rows = {path: fid for fid, path in cur.fetchall()}
-    con.execute("DELETE FROM Files WHERE domain IS NULL OR domain != ?", (domain,))
+    placeholders = ",".join("?" * len(keep_domains))
+    keep_rows = con.execute(
+        f"SELECT fileID, domain, relativePath, file FROM Files WHERE domain IN ({placeholders})",
+        keep_domains).fetchall()
+    dropped: set[str] = set()
+    for fid, dom, _rel, meta in keep_rows:
+        if not fid:
+            continue
+        archived = plistlib.loads(meta) if meta else {}
+        obj = (archived.get("$objects", [{}, {}])[1] or {})
+        is_dir = (obj.get("Mode", 0) & 0o170000) == 0o040000
+        if is_dir:
+            continue
+        if dom == MEDIA_DOMAIN:
+            dropped.add(fid)  # 照片域只留目录骨架，文件行全删（见 docstring 规则2）
+        elif not os.path.exists(os.path.join(base_dir, fid[:2], fid)):
+            dropped.add(fid)
+    con.executemany("DELETE FROM Files WHERE fileID=?", [(d,) for d in dropped])
+    con.execute(f"DELETE FROM Files WHERE domain IS NULL OR domain NOT IN ({placeholders})",
+                keep_domains)
     # 设备会按清单索要域内全部文件正文，未替换的必须原样在场（硬链接省时间）
-    for rel_path, fid in rows.items():
-        if rel_path in replacements:
+    for fid, _dom, rel_path, _meta in keep_rows:
+        if not fid or fid in dropped or rel_path in replacements:
             continue
         src = os.path.join(base_dir, fid[:2], fid)
         if not os.path.exists(src):
@@ -312,7 +409,10 @@ async def restore_min_set(udid: str, restore_dir: str, reboot: bool = True) -> d
     restore_dir 为 build_min_restore_set 返回的根目录（内含以 UDID 命名的子目录）。
     skip_apps=True 避免触发 App Store 重装；remove=False 保证设备端不在清单内的
     用户数据一律不动。参数面（system/settings 组合）以 M1 真机实验定稿。
+    真机踩坑（2027-01-02）：增量备份刚结束时设备端备份服务还忙，立刻发恢复
+    会在握手被掐断（ConnectionTerminatedError），先缓 15 秒再连。
     """
+    await asyncio.sleep(15)
     lockdown = await device.connect(udid)
     backups = Mobilebackup2Service(lockdown)
     await backups.restore(
@@ -405,7 +505,8 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed
         # 其余托管状态缓存原样回写，设备会卡在"正在设置设备管理服务"，故全域归零。
         base_dir = None
         if try_fast:
-            # 先试"模板欺骗"快速通道：伪造增量目录 + 增量备份，只回传配置域，约 30 秒
+            # 先试"模板欺骗"快速通道：伪造增量目录 + 增量备份，只回传配置域正文，
+            # 约半分钟
             try:
                 base_dir = await fetch_cc_via_template(udid, backup_dir)
                 result["steps"].append({"fast_backup": base_dir})
@@ -436,6 +537,12 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed
         restore_dir = build_min_restore_set(base_dir, replacements=replacements)
         result["steps"].append({"build_restore_set": restore_dir,
                                 "zeroed_plists": len(replacements)})
+        try:
+            media_before = await media_inventory(udid)
+            result["steps"].append({"media_before": media_before})
+        except Exception as exc:  # noqa: BLE001 清点失败不阻断清理
+            media_before = None
+            result["steps"].append({"media_inventory_failed": str(exc)})
         await restore_min_set(udid, restore_dir)
         restored = True
         result["steps"].append({"restored": True})
@@ -453,6 +560,15 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed
         return {**result, "ok": False,
                 "error": "恢复已执行，但 5 分钟内未等到设备回到电脑，无法复检，请联系技术支持。"}
     if restored:
+        # 相册对比：照片域只声明在场不回写文件，正常应逐项不减
+        try:
+            media_after = await media_inventory(udid)
+            result["steps"].append({"media_after": media_after})
+            warn = media_inventory_verdict(media_before, media_after)
+            if warn:
+                result["media_warning"] = warn
+        except Exception as exc:  # noqa: BLE001 复检清点失败不阻断收尾
+            result["steps"].append({"media_inventory_failed": str(exc)})
         # 激活收尾只在真正做过备份回写的分支执行，避免对健康设备无谓反激活
         try:
             fin = await finalize_activation(udid)
@@ -472,4 +588,6 @@ async def run_clean(udid: str, backup_dir: str, dry_run: bool = False, confirmed
         result["state"] += "；激活收尾已完成，设备已自动重启，稍候走完设置即进入桌面"
     elif ok and result.get("need_user_reboot"):
         result["state"] += "；激活收尾已完成，请手动重启设备一次，再让其走完设置"
+    if result.get("media_warning"):
+        result["state"] += "；注意：" + result["media_warning"]
     return {**result, "ok": ok}

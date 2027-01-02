@@ -1163,6 +1163,9 @@ class ApdWizard(tk.Tk):
         if result.get("finalize_error"):
             self._append_log(f"激活收尾未完成：{result['finalize_error']}"
                              "。若设备卡在「正在设置设备管理服务」，请联系技术支持。")
+        media_tip = ("；" + result["media_warning"]) if result.get("media_warning") else ""
+        if result.get("media_warning"):
+            self._append_log(f"注意：{result['media_warning']}")
         if result.get("ok"):
             supervised = after.get("supervised")
             if not supervised:
@@ -1172,7 +1175,8 @@ class ApdWizard(tk.Tk):
                     reboot_tip = "请先手动重启设备一次，再让其走完设置。"
                 else:
                     reboot_tip = "请观察设备设置向导走完，「正在设置设备管理服务」应几分钟内通过。"
-                self._set_conclusion("执行完成：复检确认监管残留已清除，资料保留，积分已核销。" + reboot_tip)
+                self._set_conclusion("执行完成：复检确认监管残留已清除，资料保留，积分已核销。"
+                                     + reboot_tip + media_tip)
                 self.dev_status.configure(text="已完成", fg=self.c["ok"])
                 self._append_log("清理与复检完成。")
                 self._clean_done = True
