@@ -821,7 +821,9 @@ class ApdWizard(tk.Tk):
 
     def _auto_scan_loop(self) -> None:
         try:
-            if not self.busy and not self._selected_udid():
+            # 每轮都重扫：换机场景下选择框里残留的是已拔走的旧设备，
+            # 若只在空选择时扫描，新设备永远识别不到（真机反馈 bug）
+            if not self.busy:
                 self.refresh_devices(auto=True)
         finally:
             self.after(8000, self._auto_scan_loop)
@@ -904,6 +906,11 @@ class ApdWizard(tk.Tk):
         elif tag == "inspect_err":
             self.dev_status.configure(text="体检失败", fg=self.c["err"])
             self._append_log(f"体检失败：{payload}")
+            if "Device not found" in str(payload):
+                # 选中的设备已被拔走：清掉过期选择并立即重扫，等新设备接上自动体检
+                self._reset_device_view()
+                self.device_combo.set("")
+                self.refresh_devices(auto=True)
         elif tag == "backup":
             self._backup_running = False
             self.backup_status.configure(text="备份完成", fg=self.c["ok"])
@@ -1061,9 +1068,6 @@ class ApdWizard(tk.Tk):
                         f"积分授权成功，已预扣 1 分，剩余 {auth.get('credits', '?')} 分。"))
             self.q.put(("log", "先走快速通道（样板清单增量备份），约需半分钟；"
                         "设备若弹出「输入密码以继续备份」，请在设备上解锁输入锁屏密码。"))
-            self.q.put(("log", "本次将把整个托管配置域归零写回（不只是云端配置一项），"
-                        "完成后设备自动重启进入设置向导；随后自动执行激活收尾（反激活并重新激活），"
-                        "收尾成功后设备会自动重启一次进入桌面；若自动重启失败，再手动重启即可。"))
             try:
                 result = asyncio.run(clean.run_clean(udid, backup_dir, confirmed=True, try_fast=True))
             except Exception as exc:
