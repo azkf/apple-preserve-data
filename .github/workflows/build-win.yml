@@ -30,6 +30,7 @@ jobs:
       - name: 解密样板清单
         env:
           APD_TPL_PWD: ${{ secrets.APD_TPL_PWD }}
+          PYTHONIOENCODING: utf-8
         run: |
           python scripts/decrypt_templates.py build_assets/apd_templates.bin src\apple_preserve_data\templates\ios_backup
           if ($LASTEXITCODE -ne 0) { Write-Error "样板解密失败：检查 APD_TPL_PWD 密钥是否已配置"; exit 1 }

@@ -12,6 +12,8 @@ from io import BytesIO
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 NEED = ("Info.plist", "Manifest.plist", "Status.plist", "Manifest.db")
 
 

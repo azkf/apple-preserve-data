@@ -12,6 +12,8 @@ from io import BytesIO
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 
 def main() -> None:
     src, dst = sys.argv[1], sys.argv[2]
