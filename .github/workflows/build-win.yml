@@ -24,17 +24,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install . pyinstaller
 
-      # 明文样板含送样设备标识，仓库里只放 AES-256-GCM 密文 build_assets/apd_templates.bin，
-      # 口令存仓库 Secrets（APD_TPL_PWD）。解出的明文目录随后由 --add-data 打进包，
-      # Windows 端才有 30 秒快速通道。
-      - name: 解密样板清单
-        env:
-          APD_TPL_PWD: ${{ secrets.APD_TPL_PWD }}
-          PYTHONIOENCODING: utf-8
-        run: |
-          python scripts/decrypt_templates.py build_assets/apd_templates.bin src\apple_preserve_data\templates\ios_backup
-          if ($LASTEXITCODE -ne 0) { Write-Error "样板解密失败：检查 APD_TPL_PWD 密钥是否已配置"; exit 1 }
-
+      # 样板四件套明文随仓库分发（用户 2027-01-02 拍板不敏感），pyinstaller 直接 --add-data 带上，
+      # Windows 端因此有 30 秒快速通道；不再需要加密产物与密钥。
       # --copy-metadata 不可省：这些包在 import 时用 importlib.metadata 查自身版本，
       # PyInstaller 默认不打 dist-info 元数据，缺了 exe 启动即崩（No package metadata was found）。
       # 名单按 Windows 依赖树扫描得出：apple-compress 是 Mac 专属、Windows 装的是 lzfse，不能照搬 Mac 清单
