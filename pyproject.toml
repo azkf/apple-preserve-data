@@ -1,6 +1,6 @@
 [project]
 name = "apple-preserve-data"
-version = "0.2.1"
+version = "0.2.2"
 description = "保资料下锁·门店设备端工具：清理已退管 iPhone/iPad 本地的监管残留（仅处理自家 MDM 平台入网的设备）"
 requires-python = ">=3.10"
 dependencies = [
